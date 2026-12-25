@@ -215,6 +215,7 @@
                   {% if item.distance is not none %}{{ item.distance }} km from
                   provincial capital{% else %}Distance unknown{% endif %}
                 </div>
+                <div>Joined Facebook: {{ item.joined_year or 'unknown' }}</div>
                 {% if item.seller_name %}
                 <div class="mt-1">
                   Seller: {% if item.seller_url %}

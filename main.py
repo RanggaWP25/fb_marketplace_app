@@ -20,6 +20,10 @@ FACEBOOK_URL = (
     "https://api.apify.com/v2/acts/apify~facebook-marketplace-scraper"
     "/run-sync-get-dataset-items"
 )
+SELLER_URL = (
+    "https://api.apify.com/v2/acts/alpha-scraper~facebook-marketplace-seller-profile-scraper"
+    "/run-sync-get-dataset-items"
+)
 load_dotenv(Path(__file__).with_name(".env"), override=True)
 TOKEN = os.getenv("APIFY_TOKEN", "").strip()
 MAX_FETCH = 100
@@ -173,6 +177,47 @@ def format_date(value):
         "%d %b %Y, %H:%M WIB"
     )
 
+def get_listing_id(url):
+    return (url or "").split("?")[0].rstrip("/").split("/")[-1]
+
+def add_join_years(data):
+    if not data:
+        return
+    try:
+        response = requests.post(
+            SELLER_URL,
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={
+                "startUrls": [x["listing_url"] for x in data],
+                "searchQueries": [],
+                "maxItems": len(data),
+            },
+            timeout=310,
+        )
+        response.raise_for_status()
+        records = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        print("Join year lookup failed:", exc)
+        return
+
+    years = {}
+    for r in records:
+        year = r.get("joinedFacebookYear")
+        if not year:
+            continue
+        for key in (
+            get_listing_id(r.get("sourceListingUrl")),
+            r.get("sellerId"),
+            r.get("marketplaceProfileId"),
+        ):
+            if key:
+                years[str(key)] = year
+
+    for x in data:
+        x["joined_year"] = years.get(get_listing_id(x["listing_url"])) or years.get(
+            x["seller_id"]
+        )
+
 def get_listings(keyword, province, radius, total, hidden_words):
     slug, lat, lng = PROVINCES[province]
     url = (
@@ -209,8 +254,6 @@ def get_listings(keyword, province, radius, total, hidden_words):
     )
 
     for item in items:
-        if len(data) >= total:
-            break
         link = item.get("listingUrl") or item.get("itemUrl") or ""
         listing_id = str(item.get("id") or link.rstrip("/").split("/")[-1]).strip()
         title_text = (
@@ -249,6 +292,7 @@ def get_listings(keyword, province, radius, total, hidden_words):
             "description": description,
             "seller_name": seller_name,
             "seller_url": seller_url,
+            "seller_id": str(seller_raw.get("id") or "") if isinstance(seller_raw, dict) else "",
             "whatsapp": get_whatsapp(full_text),
             "date": format_date(item.get("timestamp")),
             "location": (item.get("locationText") or {}).get("text") or "",
@@ -260,6 +304,16 @@ def get_listings(keyword, province, radius, total, hidden_words):
                 if (p.get("image") or {}).get("uri")
             ][:5],
         })
+
+    add_join_years(data)
+    if data and not any(x.get("joined_year") for x in data):
+        errors.append("Join year lookup failed.")
+    
+    current_year = datetime.now(timezone(timedelta(hours=7))).year
+    data = [
+        x for x in data
+        if x.get("joined_year") and int(x["joined_year"]) < current_year
+    ][:total]
 
     error = " | ".join(errors) if (errors and not data) else ""
     return data, error

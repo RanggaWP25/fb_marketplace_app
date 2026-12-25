@@ -215,6 +215,23 @@
                   {% if item.distance is not none %}{{ item.distance }} km from
                   provincial capital{% else %}Distance unknown{% endif %}
                 </div>
+                {% if item.seller_name %}
+                <div class="mt-1">
+                  Seller: {% if item.seller_url %}
+                  <a
+                    href="{{ item.seller_url }}"
+                    target="_blank"
+                    rel="noopener"
+                    class="fw-semibold text-decoration-none"
+                    >{{ item.seller_name }}</a
+                  >
+                  {% else %}
+                  <span class="fw-semibold text-body"
+                    >{{ item.seller_name }}</span
+                  >
+                  {% endif %}
+                </div>
+                {% endif %}
               </div>
               <div class="description border-top pt-3 mb-4">
                 {{ (item.description or 'No description.')|trim }}

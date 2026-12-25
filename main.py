@@ -5,13 +5,15 @@ import re
 import shutil
 import tempfile
 import threading
-import uuid
 import unicodedata
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote_plus
+
 import requests
+import json
 from dotenv import load_dotenv
 
 FACEBOOK_URL = (
@@ -100,20 +102,26 @@ def get_distance(item, lat, lng):
         lng2 = float(item.get("longitude") or place.get("longitude"))
     except (TypeError, ValueError):
         return None
-    a = (math.sin(math.radians(lat2 - lat) / 2) ** 2
-         + math.cos(math.radians(lat)) * math.cos(math.radians(lat2))
-         * math.sin(math.radians(lng2 - lng) / 2) ** 2)
+    a = (
+        math.sin(math.radians(lat2 - lat) / 2) ** 2
+        + math.cos(math.radians(lat))
+        * math.cos(math.radians(lat2))
+        * math.sin(math.radians(lng2 - lng) / 2) ** 2
+    )
     return 6371 * 2 * math.asin(math.sqrt(a))
 
-def fetch(url, limit):
+def fetch(url, limit, include_details=True):
     if not TOKEN:
         raise RuntimeError("APIFY_TOKEN is empty. Fill it in the .env file.")
     try:
         response = requests.post(
             FACEBOOK_URL,
             headers={"Authorization": f"Bearer {TOKEN}"},
-            json={"startUrls": [{"url": url}], "resultsLimit": limit,
-                  "includeListingDetails": True},
+            json={
+                "startUrls": [{"url": url}],
+                "resultsLimit": limit,
+                "includeListingDetails": include_details,
+            },
             timeout=310,
         )
     except requests.RequestException:
@@ -121,8 +129,33 @@ def fetch(url, limit):
     if response.status_code == 401:
         raise RuntimeError("The Apify token is invalid.")
     if not response.ok:
-        raise RuntimeError(f"Apify returned error {response.status_code}: {response.text[:200]}")
+        raise RuntimeError(
+            f"Apify returned error {response.status_code}: {response.text[:200]}"
+        )
     return response.json()
+
+def build_seller_info(seller):
+    if not isinstance(seller, dict):
+        return "", ""
+    name = (seller.get("name") or "").strip()
+    seller_id = str(seller.get("id") or "").strip()
+    url = (seller.get("url") or seller.get("profileUrl") or "").strip()
+    if not url and seller_id:
+        if seller_id.startswith("pfbid"):
+            url = f"https://www.facebook.com/profile.php?id={seller_id}"
+        else:
+            url = f"https://www.facebook.com/marketplace/profile/{seller_id}/"
+    return name, url
+
+def fetch_sellers_map(url, limit):
+    items = fetch(url, limit, include_details=False)
+    sellers = {}
+    for item in items:
+        item_id = str(item.get("id") or "").strip()
+        seller = item.get("marketplace_listing_seller")
+        if item_id and isinstance(seller, dict):
+            sellers[item_id] = seller
+    return sellers
 
 def format_price(price):
     try:
@@ -136,30 +169,60 @@ def format_date(value):
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except (AttributeError, ValueError):
         return ""
-    return parsed.astimezone(timezone(timedelta(hours=7))).strftime("%d %b %Y, %H:%M WIB")
+    return parsed.astimezone(timezone(timedelta(hours=7))).strftime(
+        "%d %b %Y, %H:%M WIB"
+    )
 
 def get_listings(keyword, province, radius, total, hidden_words):
     slug, lat, lng = PROVINCES[province]
-    url = (f"https://www.facebook.com/marketplace/{slug}/search/"
-           f"?query={quote_plus(keyword)}")
+    url = (
+        f"https://www.facebook.com/marketplace/{slug}/search/"
+        f"?query={quote_plus(keyword)}"
+    )
+    fetch_limit = min(total + 10, MAX_FETCH)
     data, seen = [], set()
-    error = ""
+    errors = []
 
-    try:
-        items = fetch(url, min(total + 10, MAX_FETCH))
-    except RuntimeError as exc:
-        items, error = [], str(exc)
-    print("URL:", url, "| items from Apify:", len(items))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        detail_future = pool.submit(fetch, url, fetch_limit, True)
+        seller_future = pool.submit(fetch_sellers_map, url, fetch_limit)
+
+        try:
+            items = detail_future.result()
+        except RuntimeError as exc:
+            items = []
+            errors.append(str(exc))
+
+        try:
+            sellers_by_id = seller_future.result()
+        except RuntimeError as exc:
+            sellers_by_id = {}
+            errors.append(f"Seller lookup failed: {exc}")
+
+    print(
+        "URL:",
+        url,
+        "| details:",
+        len(items),
+        "| sellers matched:",
+        len(sellers_by_id),
+    )
 
     for item in items:
         if len(data) >= total:
             break
         link = item.get("listingUrl") or item.get("itemUrl") or ""
-        listing_id = link.rstrip("/").split("/")[-1]
-        title_text = item.get("listingTitle") or item.get("marketplace_listing_title") or ""
+        listing_id = str(item.get("id") or link.rstrip("/").split("/")[-1]).strip()
+        title_text = (
+            item.get("listingTitle")
+            or item.get("marketplace_listing_title")
+            or ""
+        )
         description = (item.get("description") or {}).get("text") or ""
         full_text = f"{title_text}\n{description}"
-        if not link.startswith("https://") or has_hidden_word(full_text, hidden_words):
+        if not link.startswith("https://") or has_hidden_word(
+            full_text, hidden_words
+        ):
             continue
         distance = get_distance(item, lat, lng)
         if distance is not None and distance > radius:
@@ -175,19 +238,30 @@ def get_listings(keyword, province, radius, total, hidden_words):
             continue
         seen.update(keys)
 
+        seller_raw = item.get("marketplace_listing_seller") or sellers_by_id.get(
+            listing_id
+        )
+        seller_name, seller_url = build_seller_info(seller_raw)
+
         data.append({
             "listing_url": link,
             "title": title_text or "Untitled",
             "description": description,
+            "seller_name": seller_name,
+            "seller_url": seller_url,
             "whatsapp": get_whatsapp(full_text),
             "date": format_date(item.get("timestamp")),
             "location": (item.get("locationText") or {}).get("text") or "",
             "distance": None if distance is None else round(distance, 1),
             "price": format_price(item.get("listingPrice")),
-            "photo_urls": [p["image"]["uri"] for p in item.get("listingPhotos") or []
-                           if (p.get("image") or {}).get("uri")][:5],
+            "photo_urls": [
+                p["image"]["uri"]
+                for p in item.get("listingPhotos") or []
+                if (p.get("image") or {}).get("uri")
+            ][:5],
         })
 
+    error = " | ".join(errors) if (errors and not data) else ""
     return data, error
 
 def download_photo(url):
@@ -213,17 +287,30 @@ def handle_search(form):
     province = form.get("province", "")
     radius = form.get("radius", "")
     radius = int(radius) if radius.isdecimal() else None
-    if (not keyword or province not in PROVINCES or radius not in RADIUS_CHOICES
-            or not total.isdecimal() or not 1 <= int(total) <= MAX_FETCH):
-        state["message"] = f"Keyword, province, radius, and total data (1 to {MAX_FETCH}) are required."
+    if (
+        not keyword
+        or province not in PROVINCES
+        or radius not in RADIUS_CHOICES
+        or not total.isdecimal()
+        or not 1 <= int(total) <= MAX_FETCH
+    ):
+        state["message"] = (
+            f"Keyword, province, radius, and total data (1 to {MAX_FETCH}) are required."
+        )
         return
     if not lock.acquire(blocking=False):
-        state["message"] = "A search is already running. Please wait, then refresh this page."
+        state["message"] = (
+            "A search is already running. Please wait, then refresh this page."
+        )
         return
 
     try:
         state["form"] = dict(form.items())
-        words = [w.strip().lower() for w in form.get("hidden", "").split(",") if w.strip()]
+        words = [
+            w.strip().lower()
+            for w in form.get("hidden", "").split(",")
+            if w.strip()
+        ]
         data, error = get_listings(keyword, province, radius, int(total), words)
         if data or not error:
             clear_data()
@@ -232,7 +319,9 @@ def handle_search(form):
                     names = pool.map(download_photo, item.pop("photo_urls"))
                     item["photos"] = [n for n in names if n]
             state["listings"] = data
-        state["message"] = error or f"Found {len(data)} of {total} requested listing(s)."
+        state["message"] = (
+            error or f"Found {len(data)} of {total} requested listing(s)."
+        )
     finally:
         lock.release()
 

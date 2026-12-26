@@ -24,6 +24,12 @@ SELLER_URL = (
     "https://api.apify.com/v2/acts/dz_omar~facebook-marketplace-scraper"
     "/run-sync-get-dataset-items"
 )
+INVENTORY_URL = (
+    "https://api.apify.com/v2/acts/unitbytes~facebook-marketplace-seller-scraper"
+    "/run-sync-get-dataset-items"
+)
+MAX_PER_SELLER = 2
+SELLER_LIMIT = 10
 load_dotenv(Path(__file__).with_name(".env"), override=True)
 TOKEN = os.getenv("APIFY_TOKEN", "").strip()
 MAX_FETCH = 100
@@ -209,6 +215,53 @@ def add_join_years(data):
     for x in data:
         x["joined_year"] = years.get(get_listing_id(x["listing_url"]))
 
+def count_seller_listings(listing_url, keyword):
+    try:
+        response = requests.post(
+            INVENTORY_URL,
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={
+                "start_urls": [{"url": listing_url}],
+                "include_sold": False,
+                "max_items_per_seller": SELLER_LIMIT,
+            },
+            timeout=310,
+        )
+        response.raise_for_status()
+        titles = [
+            (r.get("title") or "").lower()
+            for r in response.json()[0]["active_listings"]
+        ]
+    except (requests.RequestException, ValueError, AttributeError,
+            KeyError, IndexError, TypeError) as exc:
+        print("Seller check failed:", exc)
+        return None
+    if not titles:
+        print("No seller listings:", response.text[:300])
+        return None
+
+    words = keyword.lower().split()
+    return sum(
+        all(w in t for w in words) or bool(re.search(r"\b(19|20)\d{2}\b", t))
+        for t in titles
+    )
+
+def filter_by_seller(data, keyword, total):
+    counts, result = {}, []
+    for x in data:
+        if len(result) >= total:
+            break
+        seller_id = x["seller_id"]
+        if not seller_id:
+            continue
+        if seller_id not in counts:
+            counts[seller_id] = count_seller_listings(x["listing_url"], keyword)
+            print("Seller:", x["seller_name"], "| matches:", counts[seller_id])
+        count = counts[seller_id]
+        if count is not None and count <= MAX_PER_SELLER:
+            result.append(x)
+    return result
+
 def get_listings(keyword, province, radius, total, hidden_words):
     slug, lat, lng = PROVINCES[province]
     url = (
@@ -304,7 +357,8 @@ def get_listings(keyword, province, radius, total, hidden_words):
     data = [
         x for x in data
         if x.get("joined_year") and int(x["joined_year"]) < current_year
-    ][:total]
+    ]
+    data = filter_by_seller(data, keyword, total)
 
     error = " | ".join(errors) if (errors and not data) else ""
     return data, error

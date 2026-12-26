@@ -16,11 +16,7 @@ import requests
 import json
 from dotenv import load_dotenv
 
-FACEBOOK_URL = (
-    "https://api.apify.com/v2/acts/apify~facebook-marketplace-scraper"
-    "/run-sync-get-dataset-items"
-)
-SELLER_URL = (
+SCRAPER_URL = (
     "https://api.apify.com/v2/acts/dz_omar~facebook-marketplace-scraper"
     "/run-sync-get-dataset-items"
 )
@@ -28,7 +24,7 @@ INVENTORY_URL = (
     "https://api.apify.com/v2/acts/unitbytes~facebook-marketplace-seller-scraper"
     "/run-sync-get-dataset-items"
 )
-MAX_PER_SELLER = 2
+MAX_PER_SELLER = 3
 SELLER_LIMIT = 10
 load_dotenv(Path(__file__).with_name(".env"), override=True)
 TOKEN = os.getenv("APIFY_TOKEN", "").strip()
@@ -120,17 +116,17 @@ def get_distance(item, lat, lng):
     )
     return 6371 * 2 * math.asin(math.sqrt(a))
 
-def fetch(url, limit, include_details=True):
+def fetch(url, limit):
     if not TOKEN:
         raise RuntimeError("APIFY_TOKEN is empty. Fill it in the .env file.")
     try:
         response = requests.post(
-            FACEBOOK_URL,
+            SCRAPER_URL,
             headers={"Authorization": f"Bearer {TOKEN}"},
             json={
-                "startUrls": [{"url": url}],
-                "resultsLimit": limit,
-                "includeListingDetails": include_details,
+                "startUrls": [url],
+                "maxResultsPerSearch": limit,
+                "includeDetails": True,
             },
             timeout=310,
         )
@@ -157,16 +153,6 @@ def build_seller_info(seller):
             url = f"https://www.facebook.com/marketplace/profile/{seller_id}/"
     return name, url
 
-def fetch_sellers_map(url, limit):
-    items = fetch(url, limit, include_details=False)
-    sellers = {}
-    for item in items:
-        item_id = str(item.get("id") or "").strip()
-        seller = item.get("marketplace_listing_seller")
-        if item_id and isinstance(seller, dict):
-            sellers[item_id] = seller
-    return sellers
-
 def format_price(price):
     try:
         amount = int(float((price or {}).get("amount") or 0))
@@ -182,38 +168,6 @@ def format_date(value):
     return parsed.astimezone(timezone(timedelta(hours=7))).strftime(
         "%d %b %Y, %H:%M WIB"
     )
-
-def get_listing_id(url):
-    return (url or "").split("?")[0].rstrip("/").split("/")[-1]
-
-def add_join_years(data):
-    if not data:
-        return
-    try:
-        response = requests.post(
-            SELLER_URL,
-            headers={"Authorization": f"Bearer {TOKEN}"},
-            json={
-                "startUrls": [x["listing_url"] for x in data],
-                "includeDetails": True,
-            },
-            timeout=310,
-        )
-        response.raise_for_status()
-        records = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        print("Join year lookup failed:", exc)
-        return
-
-    years = {
-        str(r.get("id")): r["seller_joined_at"][:4]
-        for r in records
-        if r.get("seller_joined_at")
-    }
-    print("Join year found:", len(years), "of", len(data))
-
-    for x in data:
-        x["joined_year"] = years.get(get_listing_id(x["listing_url"]))
 
 def count_seller_listings(listing_url, keyword):
     try:
@@ -242,7 +196,7 @@ def count_seller_listings(listing_url, keyword):
 
     words = keyword.lower().split()
     return sum(
-        all(w in t for w in words) or bool(re.search(r"\b(19|20)\d{2}\b", t))
+        any(w in t for w in words) or bool(re.search(r"\b(19|20)\d{2}\b", t))
         for t in titles
     )
 
@@ -268,100 +222,60 @@ def get_listings(keyword, province, radius, total, hidden_words):
         f"https://www.facebook.com/marketplace/{slug}/search/"
         f"?query={quote_plus(keyword)}"
     )
-    fetch_limit = min(total + 5, MAX_FETCH)
+    try:
+        items = fetch(url, min(total + 10, MAX_FETCH))
+    except RuntimeError as exc:
+        return [], str(exc)
+    print("URL:", url, "| listings:", len(items))
+
+    current_year = datetime.now(timezone(timedelta(hours=7))).year
     data, seen = [], set()
-    errors = []
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        detail_future = pool.submit(fetch, url, fetch_limit, True)
-        seller_future = pool.submit(fetch_sellers_map, url, fetch_limit)
-
-        try:
-            items = detail_future.result()
-        except RuntimeError as exc:
-            items = []
-            errors.append(str(exc))
-
-        try:
-            sellers_by_id = seller_future.result()
-        except RuntimeError as exc:
-            sellers_by_id = {}
-            errors.append(f"Seller lookup failed: {exc}")
-
-    print(
-        "URL:",
-        url,
-        "| details:",
-        len(items),
-        "| sellers matched:",
-        len(sellers_by_id),
-    )
 
     for item in items:
-        link = item.get("listingUrl") or item.get("itemUrl") or ""
-        listing_id = str(item.get("id") or link.rstrip("/").split("/")[-1]).strip()
-        title_text = (
-            item.get("listingTitle")
-            or item.get("marketplace_listing_title")
-            or ""
-        )
-        description = (item.get("description") or {}).get("text") or ""
-        full_text = f"{title_text}\n{description}"
-        if not link.startswith("https://") or has_hidden_word(
-            full_text, hidden_words
-        ):
+        link = item.get("url") or ""
+        title = item.get("title") or ""
+        description = item.get("description") or ""
+        full_text = f"{title}\n{description}"
+        if not link.startswith("https://") or has_hidden_word(full_text, hidden_words):
             continue
         distance = get_distance(item, lat, lng)
         if distance is not None and distance > radius:
             continue
 
-        price = (item.get("listingPrice") or {}).get("amount")
-        keys = {("id", listing_id)}
-        if normalize(title_text):
-            keys.add(("title", normalize(title_text), price))
+        keys = {("id", str(item.get("id")))}
+        if normalize(title):
+            keys.add(("title", normalize(title), item.get("price")))
         if normalize(description):
             keys.add(("desc", normalize(description)))
         if keys & seen:
             continue
         seen.update(keys)
 
-        seller_raw = item.get("marketplace_listing_seller") or sellers_by_id.get(
-            listing_id
-        )
-        seller_name, seller_url = build_seller_info(seller_raw)
+        joined_year = (item.get("seller_joined_at") or "")[:4]
+        if not joined_year or int(joined_year) >= current_year:
+            continue
 
+        seller_id = str(item.get("seller_id") or "")
+        seller_name, seller_url = build_seller_info(
+            {"id": seller_id, "name": item.get("seller_name")}
+        )
         data.append({
             "listing_url": link,
-            "title": title_text or "Untitled",
+            "title": title or "Untitled",
             "description": description,
             "seller_name": seller_name,
             "seller_url": seller_url,
-            "seller_id": str(seller_raw.get("id") or "") if isinstance(seller_raw, dict) else "",
+            "seller_id": seller_id,
+            "joined_year": joined_year,
             "whatsapp": get_whatsapp(full_text),
-            "date": format_date(item.get("timestamp")),
-            "location": (item.get("locationText") or {}).get("text") or "",
+            "date": format_date(item.get("created_at")),
+            "location": item.get("location_name") or "",
             "distance": None if distance is None else round(distance, 1),
-            "price": format_price(item.get("listingPrice")),
-            "photo_urls": [
-                p["image"]["uri"]
-                for p in item.get("listingPhotos") or []
-                if (p.get("image") or {}).get("uri")
-            ][:5],
+            "price": format_price({"amount": item.get("price")}),
+            "photo_urls": (item.get("photos") or [])[:5],
         })
 
-    add_join_years(data)
-    if data and not any(x.get("joined_year") for x in data):
-        errors.append("Join year lookup failed.")
-    
-    current_year = datetime.now(timezone(timedelta(hours=7))).year
-    data = [
-        x for x in data
-        if x.get("joined_year") and int(x["joined_year"]) < current_year
-    ]
-    data = filter_by_seller(data, keyword, total)
-
-    error = " | ".join(errors) if (errors and not data) else ""
-    return data, error
+    return filter_by_seller(data, keyword, total), ""
 
 def download_photo(url):
     if not url.startswith("https://"):

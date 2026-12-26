@@ -15,6 +15,9 @@ from urllib.parse import quote_plus
 import requests
 import json
 from dotenv import load_dotenv
+from io import BytesIO
+from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 SCRAPER_URL = (
     "https://api.apify.com/v2/acts/dz_omar~facebook-marketplace-scraper"
@@ -77,10 +80,23 @@ PHONE_PATTERN = re.compile(
     r"(?:(?:\d|[Oo](?![A-NP-Za-np-z]))|[ \t.\-()]+(?:\d|[Oo])(?=[\dOo])){7,11}"
 )
 
-PHOTO_DIR = Path(tempfile.mkdtemp(prefix="listing_photos_"))
-atexit.register(shutil.rmtree, PHOTO_DIR, ignore_errors=True)
+PHOTO_DIR = Path(__file__).with_name("data") / "photos"
+PHOTO_DIR.mkdir(parents=True, exist_ok=True)
+DATA_FILE = PHOTO_DIR.parent / "listings.json"
 lock = threading.Lock()
 state = {"listings": [], "message": "", "form": {}}
+
+def save_data():
+    content = {"listings": state["listings"], "form": state["form"]}
+    DATA_FILE.write_text(
+        json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+if DATA_FILE.exists():
+    try:
+        state.update(json.loads(DATA_FILE.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        print("Could not load saved data:", exc)
 
 def normalize(text):
     return "".join(c for c in (text or "").lower() if c.isalnum())
@@ -332,6 +348,7 @@ def handle_search(form):
                     names = pool.map(download_photo, item.pop("photo_urls"))
                     item["photos"] = [n for n in names if n]
             state["listings"] = data
+            save_data()
         state["message"] = (
             error or f"Found {len(data)} of {total} requested listing(s)."
         )
@@ -345,6 +362,7 @@ def handle_reset():
     try:
         clear_data()
         state["form"] = {}
+        save_data()
         state["message"] = "All data has been reset."
     finally:
         lock.release()
@@ -359,3 +377,27 @@ def get_page_data():
         "radius_choices": RADIUS_CHOICES,
         "provinces": PROVINCES,
     }
+
+
+def build_excel():
+    columns = [
+        "title", "price", "location", "distance", "date", "seller_name",
+        "joined_year", "whatsapp", "listing_url", "seller_url", "description",
+    ]
+    book = Workbook()
+    sheet = book.active
+    sheet.append(columns)
+    for row, item in enumerate(state["listings"], start=2):
+        for col, key in enumerate(columns, start=1):
+            value = item.get(key)
+            if isinstance(value, str):
+                value = ILLEGAL_CHARACTERS_RE.sub("", value)
+            cell = sheet.cell(row, col, value)
+            if isinstance(value, str):
+                cell.data_type = "s"
+    for letter in "ABCDEFGHIJK":
+        sheet.column_dimensions[letter].width = 25
+    output = BytesIO()
+    book.save(output)
+    output.seek(0)
+    return output

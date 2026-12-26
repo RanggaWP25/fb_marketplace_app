@@ -1,4 +1,4 @@
-from flask import Blueprint, redirect, render_template, request, send_from_directory, url_for
+from flask import Blueprint, redirect, render_template, request, send_file, send_from_directory, url_for
 
 import main as controller
 
@@ -25,3 +25,12 @@ def reset():
 @web.get("/photos/<name>")
 def photo(name):
     return send_from_directory(controller.PHOTO_DIR, name)
+
+
+@web.get("/export")
+def export():
+    return send_file(
+        controller.build_excel(),
+        as_attachment=True,
+        download_name="listings.xlsx",
+    )

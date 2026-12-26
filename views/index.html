@@ -142,6 +142,11 @@
           >
         </div>
         {% if listings %}
+        <a
+          class="btn btn-outline-success btn-sm fw-semibold ms-auto"
+          href="{{ url_for('web.export') }}"
+          >Export Excel</a
+        >
         <form
           method="post"
           action="{{ url_for('web.reset') }}"

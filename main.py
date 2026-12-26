@@ -21,7 +21,7 @@ FACEBOOK_URL = (
     "/run-sync-get-dataset-items"
 )
 SELLER_URL = (
-    "https://api.apify.com/v2/acts/alpha-scraper~facebook-marketplace-seller-profile-scraper"
+    "https://api.apify.com/v2/acts/dz_omar~facebook-marketplace-scraper"
     "/run-sync-get-dataset-items"
 )
 load_dotenv(Path(__file__).with_name(".env"), override=True)
@@ -189,8 +189,7 @@ def add_join_years(data):
             headers={"Authorization": f"Bearer {TOKEN}"},
             json={
                 "startUrls": [x["listing_url"] for x in data],
-                "searchQueries": [],
-                "maxItems": len(data),
+                "includeDetails": True,
             },
             timeout=310,
         )
@@ -200,23 +199,15 @@ def add_join_years(data):
         print("Join year lookup failed:", exc)
         return
 
-    years = {}
-    for r in records:
-        year = r.get("joinedFacebookYear")
-        if not year:
-            continue
-        for key in (
-            get_listing_id(r.get("sourceListingUrl")),
-            r.get("sellerId"),
-            r.get("marketplaceProfileId"),
-        ):
-            if key:
-                years[str(key)] = year
+    years = {
+        str(r.get("id")): r["seller_joined_at"][:4]
+        for r in records
+        if r.get("seller_joined_at")
+    }
+    print("Join year found:", len(years), "of", len(data))
 
     for x in data:
-        x["joined_year"] = years.get(get_listing_id(x["listing_url"])) or years.get(
-            x["seller_id"]
-        )
+        x["joined_year"] = years.get(get_listing_id(x["listing_url"]))
 
 def get_listings(keyword, province, radius, total, hidden_words):
     slug, lat, lng = PROVINCES[province]
@@ -224,7 +215,7 @@ def get_listings(keyword, province, radius, total, hidden_words):
         f"https://www.facebook.com/marketplace/{slug}/search/"
         f"?query={quote_plus(keyword)}"
     )
-    fetch_limit = min(total + 10, MAX_FETCH)
+    fetch_limit = min(total + 5, MAX_FETCH)
     data, seen = [], set()
     errors = []
 
